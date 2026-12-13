@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Retro Kitchen Timer</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@700&display=swap" rel="stylesheet">
+    <style>
+        body {
+            font-family: 'JetBrains Mono', monospace;
+            background-color: #2c2c2c;
+            color: #ffffff;
+            touch-action: manipulation;
+            user-select: none;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            margin: 0;
+        }
+        @keyframes blink {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0; }
+        }
+        .animate-blink {
+            animation: blink 1s step-end infinite;
+        }
+        /* Mobile optimization: prevent zooming on double tap and ensure button responsiveness */
+        button {
+            touch-action: manipulation;
+            -webkit-tap-highlight-color: transparent;
+        }
+    </style>
+</head>
+<body class="bg-[#1a1a1a]">
+    <div id="root" class="w-full flex justify-center p-4"></div>
+
+    <!-- React and dependencies from CDN -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <script type="text/babel">
+        const { useState, useEffect, useCallback, useRef } = React;
+
+        // --- Constants ---
+        const TimerStatus = {
+            IDLE: 'IDLE',
+            RUNNING: 'RUNNING',
+            PAUSED: 'PAUSED',
+            ALARM: 'ALARM'
+        };
+
+        // --- Audio Logic ---
+        // Web Audio Context for button clicks (very low latency)
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        
+        // HTMLAudioElement for the MP3 alarm (loops sound.mp3)
+        const alarmAudio = new Audio('sound.mp3');
+        alarmAudio.loop = true;
+
+        const playClick = (freq = 2000, duration = 0.05) => {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.type = 'square';
+            osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+            gain.gain.setValueAtTime(0.05, audioCtx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + duration);
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+            osc.start();
+            osc.stop(audioCtx.currentTime + duration);
+        };
+
+        const startAlarm = () => {
+            alarmAudio.currentTime = 0;
+            alarmAudio.play().catch(err => console.log("Audio play deferred until interaction", err));
+        };
+
+        const stopAlarm = () => {
+            alarmAudio.pause();
+            alarmAudio.currentTime = 0;
+        };
+
+        // --- Seven Segment Component ---
+        const SevenSegmentDigit = ({ value, activeColor = "#1a1a1a", inactiveColor = "transparent" }) => {
+            const segments = {
+                0: [true, true, true, true, true, true, false],
+                1: [false, true, true, false, false, false, false],
+                2: [true, true, false, true, true, false, true],
+                3: [true, true, true, true, false, false, true],
+                4: [false, true, true, false, false, true, true],
+                5: [true, false, true, true, false, true, true],
+                6: [true, false, true, true, true, true, true],
+                7: [true, true, true, false, false, false, false],
+                8: [true, true, true, true, true, true, true],
+                9: [true, true, true, true, false, true, true],
+            };
+            const activeSegments = segments[value] || [false, false, false, false, false, false, false];
+            const getStyle = (index) => ({
+                fill: activeSegments[index] ? activeColor : inactiveColor,
+                transition: 'fill 0.05s ease-in-out',
+            });
+            return (
+                <svg viewBox="0 0 100 160" className="w-full h-full">
+                    <path d="M20 10 L80 10 L70 25 L30 25 Z" {...getStyle(0)} />
+                    <path d="M85 15 L85 75 L70 65 L70 25 Z" {...getStyle(1)} />
+                    <path d="M85 85 L85 145 L70 135 L70 95 Z" {...getStyle(2)} />
+                    <path d="M20 150 L80 150 L70 135 L30 135 Z" {...getStyle(3)} />
+                    <path d="M15 85 L15 145 L30 135 L30 95 Z" {...getStyle(4)} />
+                    <path d="M15 15 L15 75 L30 65 L30 25 Z" {...getStyle(5)} />
+                    <path d="M20 80 L80 80 L70 88 L30 88 L20 80 L30 72 L70 72 L80 80" {...getStyle(6)} />
+                </svg>
+            );
+        };
+
+        // --- Main App Component ---
+        const App = () => {
+            const [time, setTime] = useState(0);
+            const [input, setInput] = useState('');
+            const [status, setStatus] = useState(TimerStatus.IDLE);
+            const wakeLockRef = useRef(null);
+            const timerRef = useRef(null);
+
+            const releaseWakeLock = async () => {
+                if (wakeLockRef.current) {
+                    try { await wakeLockRef.current.release(); wakeLockRef.current = null; } catch (err) {}
+                }
+            };
+
+            const requestWakeLock = async () => {
+                if ('wakeLock' in navigator) {
+                    try { wakeLockRef.current = await navigator.wakeLock.request('screen'); } catch (err) {}
+                }
+            };
+
+            const handleStart = useCallback(() => {
+                if (status === TimerStatus.RUNNING) return;
+                
+                // User interaction resumes AudioContext
+                if (audioCtx.state === 'suspended') audioCtx.resume();
+
+                let startTime = 0;
+                if (status === TimerStatus.IDLE) {
+                    const inputStr = input || '0';
+                    const mins = parseInt(inputStr.substring(0, Math.max(0, inputStr.length - 2)) || '0', 10);
+                    const secs = parseInt(inputStr.substring(Math.max(0, inputStr.length - 2)) || '0', 10);
+                    startTime = mins * 60 + secs;
+                    if (startTime === 0) return;
+                    setTime(startTime);
+                } else {
+                    startTime = time;
+                }
+
+                setStatus(TimerStatus.RUNNING);
+                requestWakeLock();
+                playClick(2000, 0.05);
+            }, [input, status, time]);
+
+            const handleStop = useCallback(() => {
+                if (audioCtx.state === 'suspended') audioCtx.resume();
+
+                if (status === TimerStatus.ALARM) {
+                    stopAlarm();
+                    setStatus(TimerStatus.IDLE);
+                    setInput('');
+                    setTime(0);
+                    releaseWakeLock();
+                    return;
+                }
+
+                if (status === TimerStatus.RUNNING) {
+                    setStatus(TimerStatus.PAUSED);
+                    playClick(1800, 0.05);
+                } else {
+                    setStatus(TimerStatus.IDLE);
+                    setInput('');
+                    setTime(0);
+                    playClick(1500, 0.05);
+                    releaseWakeLock();
+                }
+            }, [status]);
+
+            const handleNumClick = (num) => {
+                if (status !== TimerStatus.IDLE) return;
+                if (audioCtx.state === 'suspended') audioCtx.resume();
+                playClick(2200, 0.03);
+                setInput(prev => {
+                    if (prev.length >= 4 && prev !== '0') return prev;
+                    const next = (prev === '0' ? '' : prev) + num;
+                    return next.slice(-4);
+                });
+            };
+
+            useEffect(() => {
+                if (status === TimerStatus.RUNNING) {
+                    timerRef.current = setInterval(() => {
+                        setTime(prev => {
+                            if (prev <= 1) {
+                                setStatus(TimerStatus.ALARM);
+                                startAlarm();
+                                if (timerRef.current) clearInterval(timerRef.current);
+                                return 0;
+                            }
+                            return prev - 1;
+                        });
+                    }, 1000);
+                } else {
+                    if (timerRef.current) clearInterval(timerRef.current);
+                }
+                return () => clearInterval(timerRef.current);
+            }, [status]);
+
+            const getDigits = () => {
+                if (status === TimerStatus.IDLE) {
+                    const padded = input.padStart(4, '0');
+                    return padded.split('').map(Number);
+                }
+                const mins = Math.floor(time / 60);
+                const secs = time % 60;
+                return [Math.floor(mins / 10), mins % 10, Math.floor(secs / 10), secs % 10];
+            };
+
+            const digits = getDigits();
+
+            return (
+                <div className="bg-[#b3e5fc] p-6 rounded-3xl shadow-[inset_-4px_-4px_8px_rgba(255,255,255,0.6),inset_4px_4px_8px_rgba(0,0,0,0.1),8px_8px_24px_rgba(0,0,0,0.3)] border-2 border-[#81d4fa] w-full max-w-sm mx-auto select-none overflow-hidden">
+                    {/* LCD Screen Container */}
+                    <div className={`relative bg-[#9fb56e] p-6 rounded-lg mb-8 shadow-[inset_4px_4px_10px_rgba(0,0,0,0.4)] border-2 border-gray-400 flex items-center justify-center min-h-[140px] transition-colors duration-300 ${status === TimerStatus.ALARM ? 'bg-[#b8cc81]' : ''}`}>
+                        <div className="flex items-center space-x-2 w-full max-w-[240px]">
+                            {/* Minutes */}
+                            <div className="flex space-x-1 w-1/2">
+                                <div className="flex-1 aspect-[10/16]"><SevenSegmentDigit value={digits[0]} /></div>
+                                <div className="flex-1 aspect-[10/16]"><SevenSegmentDigit value={digits[1]} /></div>
+                            </div>
+                            
+                            {/* Colon */}
+                            <div className="flex flex-col space-y-4 py-4 shrink-0">
+                                <div className={`w-2.5 h-2.5 bg-[#1a1a1a] rounded-sm ${status === TimerStatus.RUNNING || status === TimerStatus.ALARM ? 'animate-blink' : ''}`}></div>
+                                <div className={`w-2.5 h-2.5 bg-[#1a1a1a] rounded-sm ${status === TimerStatus.RUNNING || status === TimerStatus.ALARM ? 'animate-blink' : ''}`}></div>
+                            </div>
+
+                            {/* Seconds */}
+                            <div className="flex space-x-1 w-1/2">
+                                <div className="flex-1 aspect-[10/16]"><SevenSegmentDigit value={digits[2]} /></div>
+                                <div className="flex-1 aspect-[10/16]"><SevenSegmentDigit value={digits[3]} /></div>
+                            </div>
+                        </div>
+                        {/* Subtle Screen Texture */}
+                        <div className="absolute inset-0 pointer-events-none opacity-10 bg-[radial-gradient(circle,rgba(0,0,0,0.1)_1px,transparent_1px)] bg-[size:3px_3px]"></div>
+                    </div>
+
+                    {/* Button Grid */}
+                    <div className="grid grid-cols-3 gap-3">
+                        {[1, 2, 3, 4, 5, 6, 7, 8, 9].map(num => (
+                            <button
+                                key={num}
+                                onClick={() => handleNumClick(num)}
+                                disabled={status !== TimerStatus.IDLE}
+                                className="aspect-square bg-[#f5f5f5] text-[#333] text-3xl font-bold rounded-xl border-b-4 border-r-2 border-gray-400 active:border-b-0 active:border-r-0 active:translate-y-1 active:translate-x-0.5 shadow-md flex items-center justify-center transition-all disabled:opacity-50"
+                            >
+                                {num}
+                            </button>
+                        ))}
+                        
+                        {/* Swapped START/STOP: Left Bottom is STOP/CLEAR */}
+                        <button
+                            onClick={handleStop}
+                            className="aspect-square bg-[#f44336] text-white text-sm font-black rounded-xl border-b-4 border-r-2 border-red-900 active:border-b-0 active:border-r-0 active:translate-y-1 active:translate-x-0.5 shadow-md flex items-center justify-center transition-all"
+                        >
+                            {status === TimerStatus.ALARM ? 'STOP' : status === TimerStatus.RUNNING ? 'PAUSE' : 'CLEAR'}
+                        </button>
+
+                        <button
+                            onClick={() => handleNumClick(0)}
+                            disabled={status !== TimerStatus.IDLE}
+                            className="aspect-square bg-[#f5f5f5] text-[#333] text-3xl font-bold rounded-xl border-b-4 border-r-2 border-gray-400 active:border-b-0 active:border-r-0 active:translate-y-1 active:translate-x-0.5 shadow-md flex items-center justify-center transition-all disabled:opacity-50"
+                        >
+                            0
+                        </button>
+
+                        {/* Swapped START/STOP: Right Bottom is START */}
+                        <button
+                            onClick={handleStart}
+                            className="aspect-square bg-[#4caf50] text-white text-sm font-black rounded-xl border-b-4 border-r-2 border-green-800 active:border-b-0 active:border-r-0 active:translate-y-1 active:translate-x-0.5 shadow-md flex items-center justify-center transition-all"
+                        >
+                            START
+                        </button>
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
